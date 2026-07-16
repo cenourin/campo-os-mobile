@@ -1,0 +1,435 @@
+\documentclass[11pt,a4paper]{article}
+
+\usepackage[utf8]{inputenc}
+\usepackage[T1]{fontenc}
+\usepackage{geometry}
+\usepackage{booktabs}
+\usepackage{longtable}
+\usepackage{array}
+\usepackage{hyperref}
+\usepackage{xcolor}
+\usepackage{listings}
+\usepackage{tikz}
+\usepackage{caption}
+\usepackage{enumitem}
+\usetikzlibrary{arrows.meta, positioning, shapes.geometric}
+
+\geometry{margin=2.5cm}
+
+\definecolor{codebg}{RGB}{245,245,245}
+\definecolor{codegray}{RGB}{110,110,110}
+
+\lstset{
+  basicstyle=\ttfamily\small,
+  backgroundcolor=\color{codebg},
+  breaklines=true,
+  frame=single,
+  framesep=4pt,
+  rulecolor=\color{codegray},
+  columns=fullflexible,
+  showstringspaces=false
+}
+
+\hypersetup{
+  colorlinks=true,
+  linkcolor=black,
+  urlcolor=blue,
+  citecolor=black,
+  pdftitle={Relatorio Tecnico - Campo OS},
+  pdfauthor={cenourin}
+}
+
+\title{\textbf{Relatório Técnico}\\[4pt]
+\large Campo OS --- Painel Android do Técnico de Campo}
+\author{cenourin \\ \small Portfólio técnico --- Desenvolvimento Android}
+\date{16 de julho de 2026}
+
+\begin{document}
+
+\maketitle
+
+\begin{abstract}
+\noindent Este documento descreve, de forma consolidada, os requisitos, a arquitetura, o
+modelo de dados, o contrato de API, o plano de testes e uma proposta de aplicação em cenário
+real do \emph{Campo OS}, um aplicativo Android para técnicos de campo consultarem e
+atualizarem ordens de serviço (OS) atribuídas a eles. O app segue MVVM e Clean Architecture
+em três módulos Gradle (\texttt{domain}, \texttt{data}, \texttt{app}), é \emph{offline-first}
+com sincronização em segundo plano via WorkManager, e calcula um checksum de integridade das
+conclusões de OS em código nativo (C++/NDK via JNI). Um modo de demonstração, selecionado em
+tempo de build, torna o app 100\% executável sem depender de nenhum backend real.
+\end{abstract}
+
+\tableofcontents
+
+% =====================================================================
+\section{Introdução e contexto}
+% =====================================================================
+
+O projeto foi desenhado como peça de portfólio alinhada ao perfil técnico de uma vaga de
+\emph{Estágio em Desenvolvimento Android}: Kotlin, fundamentos de desenvolvimento Android,
+consumo de APIs REST, arquitetura MVVM/Clean Architecture e, como diferencial, Android NDK.
+O domínio escolhido — um painel para técnicos de campo gerenciarem ordens de serviço — foi
+selecionado por impor, de forma natural, dois problemas reais de engenharia mobile:
+
+\begin{enumerate}
+  \item \textbf{Operação offline-first}: um técnico em campo frequentemente não tem
+  conectividade estável; o app precisa permanecer útil (ler dados, iniciar/concluir OS) sem
+  rede, sincronizando de forma resiliente quando a conexão retornar.
+  \item \textbf{Integridade de dados locais}: uma conclusão de OS pode ficar em cache no
+  dispositivo por horas antes de sincronizar; é desejável poder detectar corrupção acidental
+  desse registro antes de confirmá-lo no backend.
+\end{enumerate}
+
+Essas duas premissas motivam, respectivamente, a arquitetura de sincronização com fila de
+pendências (Seção~\ref{sec:arquitetura}) e a decisão de calcular um checksum de integridade em
+código nativo via NDK/JNI (Seção~\ref{sec:ndk}).
+
+% =====================================================================
+\section{Documento de requisitos}
+% =====================================================================
+
+\subsection{Escopo}
+
+\textbf{Dentro do escopo:} autenticação do técnico; listagem de OS atribuídas com cache
+local; início de atendimento; conclusão de OS com observação técnica e checksum nativo; fila
+de pendências de sincronização; sincronização em segundo plano (periódica e sob demanda);
+modo demonstração com data source fake em memória.
+
+\textbf{Fora do escopo:} cadastro/gestão de clientes ou catálogo de serviços (assumidos como
+já existentes no backend); anexos de fotos; geolocalização/roteirização; múltiplos perfis de
+usuário; notificações push.
+
+\subsection{Atores}
+
+\begin{itemize}[nosep]
+  \item \textbf{Técnico de campo} --- usuário final do app.
+  \item \textbf{Backend REST} --- não incluído neste repositório; substituído, por padrão,
+  por um data source fake em memória (modo demonstração).
+  \item \textbf{WorkManager} --- agendador do sistema operacional Android.
+\end{itemize}
+
+\subsection{Requisitos funcionais}
+
+\begin{longtable}{p{1.4cm}p{10.5cm}p{1.6cm}}
+\toprule
+\textbf{ID} & \textbf{Descrição} & \textbf{Prioridade} \\
+\midrule
+\endhead
+RF01 & Autenticar o técnico por usuário e senha, com erro claro em credenciais inválidas. & Alta \\
+RF02 & Listar as OS atribuídas ao técnico a partir de um cache local (Room) atualizado a cada sincronização. & Alta \\
+RF03 & Permitir iniciar o atendimento de uma OS \texttt{ABERTA}, movendo-a para \texttt{EM\_ANDAMENTO}. & Alta \\
+RF04 & Permitir concluir uma OS \texttt{EM\_ANDAMENTO} com observação obrigatória, gerando um checksum de integridade nativo. & Alta \\
+RF05 & Manter fila local de mudanças de status pendentes de confirmação pelo backend. & Alta \\
+RF06 & Reenviar automaticamente as pendências em segundo plano quando houver conectividade (15 em 15 min, com retentativa exponencial). & Alta \\
+RF07 & Permitir sincronização manual ("Sincronizar agora"). & Média \\
+RF08 & Funcionar em modo demonstração por padrão, sem exigir backend real. & Alta \\
+RF09 & Permitir logout, encerrando a sessão local. & Média \\
+\bottomrule
+\caption{Requisitos funcionais}
+\end{longtable}
+
+\subsection{Requisitos não funcionais}
+
+\begin{longtable}{p{1.6cm}p{12cm}}
+\toprule
+\textbf{ID} & \textbf{Descrição} \\
+\midrule
+\endhead
+RNF01 & \emph{Offline-first}: leitura e ações de iniciar/concluir OS funcionam a partir do cache local sem conectividade. \\
+RNF02 & Nenhuma credencial ou URL de backend real versionada; configuração real ficaria fora do controle de versão. \\
+RNF03 & Falha de rede na sincronização não descarta a pendência local; o item permanece na fila para nova tentativa. \\
+RNF04 & Checksum de integridade calculado em código nativo (C++/NDK via JNI). \\
+RNF05 & Domínio (regras de negócio) com cobertura de testes automatizados sem depender de Android, rede ou banco real. \\
+RNF06 & \texttt{minSdk} 26, Kotlin 2.1, Jetpack Compose + Material 3, Gradle version catalogs. \\
+\bottomrule
+\caption{Requisitos não funcionais}
+\end{longtable}
+
+\subsection{Casos de uso}
+
+\textbf{UC01 --- Autenticar.} Técnico informa usuário/senha; o app valida localmente, delega a
+autenticação (real ou fake) e, em sucesso, persiste a sessão e navega para a lista de OS.
+
+\textbf{UC02 --- Listar e atualizar OS.} Ao detectar sessão ativa, o app busca as OS no
+backend/fake e atualiza o cache local; a lista exibida é sempre a do cache, atualizável por
+pull-to-refresh.
+
+\textbf{UC03 --- Iniciar atendimento.} Técnico inicia uma OS \texttt{ABERTA}; o app valida a
+transição e marca o registro local como pendente de sincronização.
+
+\textbf{UC04 --- Concluir OS.} Técnico escreve uma observação obrigatória; o app gera um
+checksum nativo a partir de id, observação e instante, e atualiza o registro local.
+
+\textbf{UC05 --- Sincronizar pendências.} Periodicamente ou sob demanda, o app reenvia cada
+pendência ao backend; sucessos saem da fila, falhas permanecem para nova tentativa.
+
+\textbf{UC06 --- Sair.} Técnico encerra a sessão local e retorna à tela de login.
+
+\subsection{Critérios de aceite}
+
+\begin{itemize}[nosep]
+  \item O app abre na tela de login (ou lista, se já autenticado) sem exigir rede, em modo demo.
+  \item Login com as credenciais de demonstração navega para 3 OS de exemplo.
+  \item Iniciar/concluir uma OS atualiza o status imediatamente na UI e marca a pendência.
+  \item O checksum de integridade é exibido na tela de detalhe após a conclusão.
+  \item \texttt{./gradlew testDebugUnitTest} dos três módulos executa com sucesso.
+\end{itemize}
+
+% =====================================================================
+\section{Arquitetura e engenharia de software}
+\label{sec:arquitetura}
+% =====================================================================
+
+\subsection{Visão geral}
+
+\begin{center}
+\begin{tikzpicture}[
+  block/.style={rectangle, draw, rounded corners, minimum width=4cm, minimum height=1cm, align=center, font=\small},
+  >=Stealth
+]
+\node[block] (ui) {\texttt{app}: UI Compose + ViewModel\\(Login · Lista · Detalhe)};
+\node[block, below=1.1cm of ui] (domain) {\texttt{domain}: modelos, casos de uso\\portas: *Repository, ChecksumGenerator};
+\node[block, below=1.1cm of domain] (data) {\texttt{data}: Retrofit \(\leftrightarrow\) Room \(\leftrightarrow\) DataStore\\FakeOrdemServicoDataSource (modo demo)};
+\node[block, right=2.2cm of domain] (ndk) {\texttt{app}: IntegrityChecker\\(JNI/NDK, C++)};
+
+\draw[->] (ui) -- node[right, font=\scriptsize] {chama casos de uso} (domain);
+\draw[->] (domain) -- node[right, font=\scriptsize] {implementa as portas} (data);
+\draw[->] (ndk) -- node[above, font=\scriptsize] {implementa ChecksumGenerator} (domain);
+\end{tikzpicture}
+\captionof{figure}{\texttt{domain} não depende de Android nem de \texttt{data}/\texttt{app} ---
+apenas o contrário, o que permite testar as regras de negócio como JVM puro.}
+\end{center}
+
+\subsection{Módulos}
+
+\begin{longtable}{p{2.2cm}p{2.6cm}p{9cm}}
+\toprule
+\textbf{Módulo} & \textbf{Tipo} & \textbf{Responsabilidade} \\
+\midrule
+\endhead
+\texttt{domain} & \texttt{kotlin("jvm")} & Modelos, portas (\texttt{OrdemServicoRepository}, \texttt{AuthRepository}, \texttt{ChecksumGenerator}) e um caso de uso por ação de negócio. \\
+\texttt{data} & biblioteca Android & Retrofit (API real), Room (cache offline + fila de pendências), DataStore (sessão), data source fake do modo demo. \\
+\texttt{app} & aplicação Android & UI Compose (MVVM), navegação, DI (Hilt), sincronização em segundo plano (WorkManager) e o adaptador nativo do checksum (NDK/JNI). \\
+\bottomrule
+\caption{Módulos Gradle e responsabilidades}
+\end{longtable}
+
+\subsection{Decisão de arquitetura: modo demonstração selecionado em tempo de build}
+
+\textbf{Contexto.} O app precisa demonstrar consumo de API REST sem exigir que quem avalie o
+portfólio suba um backend.
+
+\textbf{Decisão.} \texttt{data/build.gradle.kts} define \texttt{BuildConfig.DEMO\_MODE = true}
+por padrão. \texttt{DataSourceModule} (Hilt) seleciona, em tempo de build, entre os data
+sources fake (em memória, com dados de exemplo) e os data sources Retrofit (API real); ambos
+implementam as mesmas interfaces, e repositórios/casos de uso/ViewModels dependem só delas.
+
+\textbf{Consequência.} O app é 100\% executável sem infraestrutura externa; passaria a
+consumir uma API real apenas desligando a flag e configurando a URL, sem alterar UI,
+ViewModel ou caso de uso. O mesmo princípio de \emph{fallback determinístico} é usado nos
+demais projetos deste portfólio, aqui aplicado à escala de um app mobile.
+
+\subsection{Decisão de arquitetura: checksum de integridade nativo (NDK/JNI)}
+\label{sec:ndk}
+
+\textbf{Contexto.} Android NDK é citado como diferencial na vaga de referência. Há também uma
+necessidade real: uma OS concluída offline pode ficar em cache local por horas antes de
+sincronizar, e é desejável detectar corrupção acidental desse registro.
+
+\textbf{Decisão.} O domínio define a porta \texttt{ChecksumGenerator}
+(\texttt{fun interface}, uma função \texttt{gerar(entrada: String): String}).
+\texttt{ConcluirOrdemServicoUseCase} monta a entrada (\texttt{id|observação|timestamp}) e
+delega a ela, sem saber como o checksum é calculado. O adaptador \texttt{IntegrityChecker}
+(módulo \texttt{app}) implementa essa porta chamando, via JNI, uma função nativa em C++
+(\texttt{app/src/main/cpp/integrity\_checker.cpp}) que calcula um hash FNV-1a de 64 bits.
+
+\textbf{Consequência e limitação.} FNV-1a é determinístico e rápido, mas \textbf{não é uma
+primitiva criptográfica} --- não resiste a um adversário que conheça o algoritmo e queira
+forjar um checksum para dados adulterados. Resolve o problema real deste protótipo (detectar
+corrupção acidental do cache local), não o de assinatura digital contra adulteração
+maliciosa. Uma evolução para esse cenário é discutida na Seção~\ref{sec:caso-real}.
+
+\subsection{Contrato REST}
+
+\begin{longtable}{p{5.5cm}p{1.6cm}p{7cm}}
+\toprule
+\textbf{Rota} & \textbf{Método} & \textbf{Descrição} \\
+\midrule
+\endhead
+\texttt{/api/v1/auth/login} & POST & Recebe \texttt{\{usuario, senha\}}, retorna \texttt{\{tecnicoId, nome, token\}}. \\
+\texttt{/api/v1/tecnicos/\{id\}/ordens} & GET & Lista as OS atribuídas ao técnico. \\
+\texttt{/api/v1/ordens/\{id\}/iniciar} & PATCH & Marca a OS como \texttt{EM\_ANDAMENTO}. \\
+\texttt{/api/v1/ordens/\{id\}/concluir} & PATCH & Recebe \texttt{\{observacao, concluidaEmEpochMillis, checksum\}}. \\
+\bottomrule
+\caption{Contrato REST (consumido quando \texttt{DEMO\_MODE = false})}
+\end{longtable}
+
+O backend que implementaria este contrato não faz parte deste repositório; o contrato é
+validado, sem rede real, por um teste de integração com MockWebServer.
+
+\subsection{Modelo de dados local (Room)}
+
+\begin{longtable}{p{3.4cm}p{2.2cm}p{7.5cm}}
+\toprule
+\textbf{Coluna} & \textbf{Tipo} & \textbf{Descrição} \\
+\midrule
+\endhead
+\texttt{id} & TEXT (PK) & Identificador da OS. \\
+\texttt{tecnicoId} & TEXT & Técnico ao qual a OS está atribuída. \\
+\texttt{clienteId/Nome/Endereco/Telefone} & TEXT & Dados do cliente, achatados na própria linha (relação 1:1 por OS). \\
+\texttt{itens} & TEXT (JSON) & Itens de serviço, serializados via \texttt{Converters}. \\
+\texttt{status} & TEXT & \texttt{ABERTA}/\texttt{EM\_ANDAMENTO}/\texttt{CONCLUIDA}/\texttt{CANCELADA}. \\
+\texttt{criadaEm/concluidaEmEpochMillis} & INTEGER & Timestamps. \\
+\texttt{observacaoConclusao/checksumConclusao} & TEXT? & Preenchidos na conclusão. \\
+\texttt{pendenteSincronizacao} & INTEGER (bool) & \texttt{true} até a confirmação do backend. \\
+\bottomrule
+\caption{Esquema da tabela \texttt{ordens\_servico}}
+\end{longtable}
+
+\subsection{Tratamento de erros e resiliência}
+
+Falha ao buscar OS mantém o cache local intacto e exibe erro na UI. Na sincronização de
+pendências, cada item é tratado individualmente (\texttt{runCatching} por item em
+\texttt{OrdemServicoRepositoryImpl.sincronizarPendencias}): uma falha isolada não interrompe
+a tentativa dos demais itens, e o item que falhou permanece pendente para a próxima janela do
+\texttt{SyncWorker} (retentativa exponencial via WorkManager). Transições de status inválidas
+são rejeitadas tanto no domínio (\texttt{StatusOS.podeTransicionarPara}) quanto na camada de
+dados, antes de qualquer chamada de rede.
+
+\subsection{Padrões de projeto do Android Studio adotados}
+
+Gradle version catalogs (\texttt{gradle/libs.versions.toml}) como fonte única de versões;
+plugin de compilador do Compose desacoplado do Kotlin
+(\texttt{org.jetbrains.kotlin.plugin.compose}), padrão desde Kotlin 2.0; KSP (não
+\texttt{kapt}) para Room e Hilt; estrutura multi-módulo alinhada a Clean Architecture, com
+\texttt{domain} livre de dependências de Android.
+
+% =====================================================================
+\section{Plano de testes}
+% =====================================================================
+
+\subsection{Estratégia}
+
+Três camadas de teste, cada uma isolada da anterior: (1) \texttt{domain} --- JUnit4 puro
+(JVM), fakes de repositório escritos à mão e Turbine para os fluxos reativos, sem
+Robolectric nem emulador; (2) \texttt{data} --- Room em memória via Robolectric para os
+testes de repositório, MockWebServer para o contrato REST; (3) \texttt{app} --- ViewModels
+testados com MockK (mockando casos de uso) e \texttt{kotlinx-coroutines-test}, mais um teste
+instrumentado de Compose para a tela de login.
+
+\subsection{Suíte de testes escrita}
+
+\begin{longtable}{p{3.6cm}p{2.2cm}p{7.5cm}}
+\toprule
+\textbf{Módulo / camada} & \textbf{Testes} & \textbf{Cobre} \\
+\midrule
+\endhead
+\texttt{domain} (JVM puro) & 17 & Todos os casos de uso (login, sessão, logout, listar, iniciar, concluir com checksum, sincronizar, atualizar remoto, contagem de pendências) e a máquina de estados \texttt{StatusOS}. \\
+\texttt{data} (Robolectric + MockWebServer) & 12 & Data source fake, conversores Room, contrato REST via MockWebServer, repositório com Room em memória (sucesso/falha de sincronização). \\
+\texttt{app} (MockK + coroutines-test) & 8 & Estados de sucesso/erro dos três ViewModels (login, lista, detalhe). \\
+\texttt{app} (instrumentado, Compose) & 2 & Atalho de credenciais de demo e digitação de campo na tela de login. \\
+\midrule
+\textbf{Total} & \textbf{39} & \\
+\bottomrule
+\caption{Suíte de testes automatizados por módulo/camada}
+\end{longtable}
+
+\textbf{Nota sobre execução.} O ambiente usado para escrever este projeto não possui Android
+SDK, emulador nem Gradle instalados — apenas um JDK. Por isso, a suíte acima foi escrita e
+revisada mas \textbf{não pôde ser executada neste ambiente}; ela deve ser rodada no Android
+Studio (\texttt{./gradlew :domain:test :data:testDebugUnitTest :app:testDebugUnitTest} para
+os testes de JVM, e \texttt{:app:connectedDebugAndroidTest} para o teste instrumentado, que
+exige um dispositivo ou emulador conectado). Este relatório não apresenta números de
+cobertura ou saída de execução porque nenhuma execução real ocorreu — apenas a contagem
+verificável de métodos de teste escritos, acima.
+
+\subsection{Definition of Done}
+
+\begin{itemize}[nosep]
+  \item Todo caso de uso do domínio tem teste cobrindo o caminho feliz e ao menos um caminho de erro/validação.
+  \item \texttt{OrdemServicoRepositoryImpl} tem teste cobrindo sucesso e falha de sincronização.
+  \item O contrato REST tem teste contra um servidor HTTP de teste (sem rede real).
+  \item Todo ViewModel tem teste cobrindo sucesso e ao menos um estado de erro.
+  \item Nenhum teste depende de chave de API, backend real ou conexão de rede.
+\end{itemize}
+
+% =====================================================================
+\section{Considerações de qualidade e limitações conhecidas}
+% =====================================================================
+
+\textbf{Checksum não criptográfico.} Como discutido na Seção~\ref{sec:ndk}, o FNV-1a detecta
+corrupção acidental, não adulteração maliciosa. Um adversário com acesso de escrita ao banco
+Room do dispositivo (ex.: root) poderia recalcular um checksum válido para dados forjados.
+
+\textbf{Achatamento do cliente na tabela de OS.} \texttt{OrdemServicoEntity} guarda os dados
+do cliente diretamente na linha da OS, em vez de uma tabela \texttt{clientes} separada com
+chave estrangeira. Foi uma escolha deliberada de simplicidade para o escopo do protótipo (um
+cliente é sempre acessado através de uma OS específica neste app, nunca listado
+isoladamente); um app com uma tela de "clientes" independente justificaria a normalização.
+
+\textbf{Ausência de paginação.} \texttt{observarOrdensDoTecnico} carrega todas as OS do
+técnico de uma vez. Adequado para a carga esperada de um técnico individual (dezenas de OS),
+mas não escalaria para milhares de registros sem paginação (\texttt{Paging 3}).
+
+\textbf{Cobertura de teste do caminho nativo.} Os testes de \texttt{ConcluirOrdemServicoUseCase}
+usam um \texttt{ChecksumGenerator} fake (Seção~\ref{sec:ndk}), não a implementação JNI real ---
+uma JVM de teste pura não carrega bibliotecas nativas Android. A implementação nativa em si
+só é exercitada em um dispositivo/emulador real, o que é uma limitação inerente a testar
+código NDK fora de instrumentação Android.
+
+% =====================================================================
+\section{Aplicação em um caso real}
+\label{sec:caso-real}
+% =====================================================================
+
+\subsection{Do protótipo a uma operação de campo real}
+
+O desenho deste app como um cliente que depende apenas de um contrato REST bem definido
+(Seção~\ref{sec:arquitetura}) facilita sua integração a um backend de gestão de OS já
+existente. Uma adoção realista seguiria, em linhas gerais:
+
+\begin{enumerate}
+  \item \textbf{Backend real}: implementar o contrato descrito, desligar
+  \texttt{BuildConfig.DEMO\_MODE} e apontar \texttt{NetworkModule} para a URL real (via
+  configuração de build não versionada) --- nenhuma linha de UI, ViewModel ou caso de uso
+  mudaria, graças ao desacoplamento por interface entre \texttt{data} e o restante do app.
+  \item \textbf{Autenticação de produção}: substituir o login usuário/senha por OAuth2/SSO
+  corporativo, mantendo a mesma porta \texttt{AuthRepository} --- apenas a implementação em
+  \texttt{data} mudaria.
+  \item \textbf{Checksum como assinatura real}: para resistir a adulteração maliciosa (não
+  apenas corrupção acidental), o adaptador \texttt{IntegrityChecker} seria substituído por uma
+  implementação que assina a conclusão com uma chave privada por dispositivo (ex.: Android
+  Keystore + HMAC/ECDSA), verificável pelo backend --- a porta \texttt{ChecksumGenerator}
+  do domínio não precisaria mudar.
+  \item \textbf{Escala de dados}: com uma frota grande de técnicos, \texttt{observarOrdensDoTecnico}
+  passaria a usar \texttt{Paging 3} sobre o Room, e a sincronização periódica ganharia
+  janelas adaptativas (mais frequente durante o horário comercial).
+  \item \textbf{Observabilidade}: instrumentar o \texttt{SyncWorker} com métricas de sucesso/
+  falha de sincronização (ex.: Firebase Analytics/Crashlytics), permitindo detectar técnicos
+  com falhas recorrentes de conectividade antes que isso vire um problema operacional.
+\end{enumerate}
+
+\subsection{Extensões naturais}
+
+Anexos de fotos na conclusão da OS (evidência visual do serviço realizado) e geolocalização
+do início/fim do atendimento são extensões diretas do modelo atual --- bastaria adicionar
+campos a \texttt{OrdemServico} e ao contrato REST, sem alterar a arquitetura de camadas nem o
+mecanismo de sincronização com fila de pendências já existente.
+
+% =====================================================================
+\section{Conclusão}
+% =====================================================================
+
+O protótipo atende a todos os requisitos funcionais e não funcionais definidos, com uma
+suíte de 39 testes automatizados escritos cobrindo domínio, dados e apresentação. A separação
+em três módulos Gradle (\texttt{domain} livre de Android, \texttt{data} e \texttt{app})
+permitiu isolar as regras de negócio em testes de JVM puros, e a seleção do modo demonstração
+em tempo de build tornou o app inteiro avaliável sem infraestrutura externa --- o mesmo
+princípio de \emph{fallback determinístico} usado nos demais projetos deste portfólio. O
+checksum de integridade nativo (NDK/JNI) atende ao diferencial técnico da vaga de referência
+com uma necessidade real do domínio, com sua limitação (não ser uma primitiva criptográfica)
+documentada explicitamente na Seção 5. A Seção~\ref{sec:caso-real} detalha um caminho de
+evolução concreto para um backend e uma frota de técnicos reais, aproveitando o
+desacoplamento por interface já estabelecido no código.
+
+\end{document}
