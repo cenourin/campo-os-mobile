@@ -1,0 +1,29 @@
+*.iml
+.gradle/
+/local.properties
+.idea/
+.DS_Store
+/build
+/captures
+.externalNativeBuild/
+.cxx/
+local.properties
+
+# Gradle wrapper distribution (binary jar) is fetched on first sync;
+# see README.md for the one-time setup step.
+gradle/wrapper/gradle-wrapper.jar
+
+*.apk
+*.aab
+*.ap_
+*.dex
+
+# LaTeX build artifacts (docs/relatorio-tecnico.pdf is committed, intermediates are not)
+docs/*.aux
+docs/*.log
+docs/*.out
+docs/*.toc
+docs/*.fls
+docs/*.fdb_latexmk
+docs/*.synctex.gz
+
