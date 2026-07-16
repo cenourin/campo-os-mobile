@@ -13,6 +13,11 @@ android {
     defaultConfig {
         minSdk = 26
         consumerProguardFiles("consumer-rules.pro")
+
+        // Modo demonstração: usa um data source fake em memória em vez de uma API real,
+        // para que o app seja 100% executável e demonstrável sem infraestrutura de backend
+        // (mesmo princípio de fallback determinístico usado em outros projetos deste portfólio).
+        buildConfigField("boolean", "DEMO_MODE", "true")
     }
 
     buildTypes {
@@ -29,6 +34,10 @@ android {
 
     kotlinOptions {
         jvmTarget = "17"
+    }
+
+    buildFeatures {
+        buildConfig = true
     }
 }
 

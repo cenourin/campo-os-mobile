@@ -20,10 +20,6 @@ android {
 
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
 
-        // Demo mode ships a bundled in-memory fake API/data source so the app is fully
-        // runnable and demonstrable without any backend infrastructure (see docs/02-arquitetura-design.md).
-        buildConfigField("boolean", "DEMO_MODE", "true")
-
         externalNativeBuild {
             cmake {
                 cppFlags += "-std=c++17"
