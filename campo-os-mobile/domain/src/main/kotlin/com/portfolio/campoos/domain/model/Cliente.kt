@@ -1,0 +1,8 @@
+package com.portfolio.campoos.domain.model
+
+data class Cliente(
+    val id: String,
+    val nome: String,
+    val endereco: String,
+    val telefone: String,
+)
